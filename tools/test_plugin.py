@@ -116,6 +116,7 @@ def _stub_jen_plugin_api(periodic_min_minutes=None):
     plugin_api.register_search_provider = lambda *a, **k: None
     plugin_api.register_investigation_provider = lambda *a, **k: INVESTIGATION_CALLS.append((a, k))
     plugin_api.api_key_required = lambda write=False: lambda fn: fn
+    plugin_api.reservations4 = list
 
     def normalize_mac(raw):
         import re as _re
@@ -539,12 +540,45 @@ def main():
         ("a scoped admin", only_one, {"mine", "ipam-mine"}),
         ("an unrestricted admin", everything, {"mine", "theirs", "global", "ipam-mine", "ipam-theirs"}),
     ):
-        kdb, jdb = FakeDB([list(kea_rows)]), FakeDB([list(ipam_rows)])
-        p._get_kea_db = lambda kdb=kdb: kdb
+        jdb = FakeDB([list(ipam_rows)])
+        p._reservations4 = lambda: [dict(r) for r in kea_rows]
         p._get_db = lambda jdb=jdb: jdb
         p._can = can
         got = {c["label"] for c in p._candidate_hosts()}
         check(got == expected, f"_candidate_hosts: {label} is offered {sorted(expected)} (got {sorted(got)})")
+
+    # ── Q271: the plugin reads Kea through Jen, never through Kea's database ─
+    _src = pathlib.Path(ROOT, "plugin.py").read_text(encoding="utf-8")
+    check(
+        not any(w in _src for w in ("lease4", "FROM hosts", "get_kea_db", "ACTIVE_LEASE4")),
+        "source: the plugin names none of lease4, FROM hosts, get_kea_db, ACTIVE_LEASE4",
+    )
+
+    def _boom():
+        raise RuntimeError("Kea's database is away")
+
+    p._reservations4 = _boom
+    p._get_db = lambda: FakeDB([[]])
+    p._can = everything
+    try:
+        got = p._candidate_hosts()
+        check(
+            got == [],
+            f"_candidate_hosts: a reservation read that raises gives the empty answer, never a crash (got {got})",
+        )
+    except Exception as e:
+        check(False, f"_candidate_hosts: a reservation read that raises must not crash (got {e!r})")
+
+    p._reservations4 = lambda: [
+        {"ip": "", "hostname": "noaddr", "ident_hex": "AABBCCDDEE04", "ident_type": 0, "subnet_id": 1},
+        {"ip": "10.1.0.8", "hostname": "kept", "ident_hex": "AABBCCDDEE05", "ident_type": 0, "subnet_id": 1},
+    ]
+    p._get_db = lambda: FakeDB([[]])
+    got = [c["label"] for c in p._candidate_hosts()]
+    check(
+        got == ["kept"],
+        f"_candidate_hosts: a reservation with no address is dropped, one with an address kept (got {got})",
+    )
 
     # ── 1.0.2: recording results — UTC timestamps, no alert on a first success ─
     alerts = []
