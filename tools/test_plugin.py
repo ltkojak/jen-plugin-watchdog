@@ -1469,6 +1469,715 @@ def main():
         "index.html: the new markup carries no inline style and every script tag has its nonce",
     )
 
+    # ══ 1.3.0: BV12 (the picker says why it is empty), BU19 (a probe of Jen's own that broke is not a host that is down),
+    # ══ and IPv6 targets (an address, a stored column, the paired subnet, the probes, the picker) ═════════════════════
+    import subprocess as _subprocess
+
+    v = load_plugin()
+    v6_api = sys.modules["jen.plugin_api"]
+    v6_api.api_key_can_access_subnet = (
+        key_can  # the one the 1.0.2 block defined: a key's `subnet_ids`, None means every subnet
+    )
+    SUBNETS4 = {1: {"name": "A", "cidr": "10.1.0.0/24"}, 2: {"name": "B", "cidr": "10.2.0.0/24"}}
+    SUBNETS6 = {
+        10: {"name": "A6", "cidr": "2001:db8:1::/64", "paired_subnet4_id": 1},
+        11: {"name": "B6", "cidr": "2001:db8:2::/64", "paired_subnet4_id": 2},
+        12: {"name": "Loose6", "cidr": "2001:db8:3::/64", "paired_subnet4_id": None},
+        13: {"name": "Wide6", "cidr": "2001:db8:4::/48", "paired_subnet4_id": 1},
+        14: {"name": "Narrow6", "cidr": "2001:db8:4:5::/64", "paired_subnet4_id": 2},
+        15: {"name": "Text6", "cidr": "2001:db8:6::/64", "paired_subnet4_id": "2"},
+    }
+
+    # the address a target may have
+    for raw, want in (
+        ("10.0.0.5", "10.0.0.5"),
+        ("  10.0.0.5 ", "10.0.0.5"),
+        ("2001:DB8::0:5", "2001:db8::5"),
+        ("2001:0db8:0000:0000:0000:0000:0000:0005", "2001:db8::5"),
+        ("::1", "::1"),
+        ("fd00::5", "fd00::5"),
+        ("fec0::1", "fec0::1"),
+    ):
+        check(
+            v.parse_target_address(raw) == (want, ""),
+            f"parse_target_address: {raw!r} is accepted as {want!r} (got {v.parse_target_address(raw)})",
+        )
+    for raw, sentence in (
+        ("fe80::1%eth0", v.ZONE_REFUSAL),
+        ("2001:db8::1%eth0", v.ZONE_REFUSAL),
+        ("2001:db8::1%", v.ZONE_REFUSAL),
+        ("fe80::1", v.LINK_LOCAL_REFUSAL),
+        ("febf::1", v.LINK_LOCAL_REFUSAL),
+        ("::ffff:10.0.0.5", v.MAPPED_REFUSAL.format(v4="10.0.0.5")),
+        ("::ffff:a00:5", v.MAPPED_REFUSAL.format(v4="10.0.0.5")),
+        ("", v.INVALID_ADDRESS),
+        ("garbage", v.INVALID_ADDRESS),
+        ("10.0.0", v.INVALID_ADDRESS),
+        ("10.0.0.5/24", v.INVALID_ADDRESS),
+        ("2001:db8::/64", v.INVALID_ADDRESS),
+        ("[2001:db8::1]", v.INVALID_ADDRESS),
+        ("2001:db8::g", v.INVALID_ADDRESS),
+        ("2001:db8:::1", v.INVALID_ADDRESS),
+        ("abc%eth0", v.INVALID_ADDRESS),
+        (None, v.INVALID_ADDRESS),
+        (12345, v.INVALID_ADDRESS),
+    ):
+        check(
+            v.parse_target_address(raw) == (None, sentence),
+            f"parse_target_address: {raw!r} is refused with its own sentence (got {v.parse_target_address(raw)})",
+        )
+    check(
+        v.INVALID_ADDRESS == "Invalid IP address.", "the sentence for anything that is not an address is the 1.2.0 one"
+    )
+
+    # the subnet an address is stored under: an IPv6 address is in the IPv4 subnet its IPv6 subnet is paired with
+    for label, ip, want in (
+        ("an IPv4 address", "10.2.0.9", 2),
+        ("an IPv6 address in a paired subnet", "2001:db8:1::5", 1),
+        ("an IPv6 address in another paired subnet", "2001:db8:2::5", 2),
+        ("an IPv6 address in an unpaired subnet", "2001:db8:3::5", None),
+        ("an IPv6 address in no subnet", "2001:db8:99::5", None),
+        ("an IPv6 address in two subnets: the longer prefix decides", "2001:db8:4:5::7", 2),
+        ("an IPv6 address in the wider one only", "2001:db8:4:9::7", 1),
+        ("an IPv6 address whose pair is spelled as text", "2001:db8:6::7", 2),
+    ):
+        got = v.derive_subnet_id(ip, SUBNETS4, SUBNETS6)
+        check(got == want, f"derive_subnet_id: {label} is stored under {want} (got {got})")
+    check(
+        v.derive_subnet_id("2001:db8:1::5", SUBNETS4) is None
+        and v.derive_subnet_id("2001:db8:1::5", SUBNETS4, {}) is None,
+        "derive_subnet_id: an IPv6 address with no IPv6 subnets given is in no subnet, as in 1.2.0",
+    )
+    check(
+        v.derive_subnet_id("10.2.0.9", SUBNETS4, SUBNETS6) == v.derive_subnet_id("10.2.0.9", SUBNETS4) == 2,
+        "derive_subnet_id: an IPv4 address does not depend on the IPv6 subnets",
+    )
+    check(
+        v.derive_subnet_id("::ffff:10.2.0.9", SUBNETS4, SUBNETS6) is None,
+        "derive_subnet_id: an IPv4-mapped address is not looked up as an IPv4 address",
+    )
+    bad6 = {
+        1: {"cidr": "not-a-prefix", "paired_subnet4_id": 1},
+        2: {"paired_subnet4_id": 1},
+        3: {"cidr": "2001:db8::/32", "paired_subnet4_id": "x"},
+    }
+    check(
+        v.derive_subnet_id("2001:db8::5", SUBNETS4, bad6) is None,
+        "derive_subnet_id: an IPv6 subnet that cannot be read, or whose pair is not a number, is no subnet",
+    )
+
+    # BV12: the picker
+    class StoreSaid(Exception):
+        def __init__(self, sentence):
+            super().__init__(sentence)
+            self.sentence = sentence
+
+    def reads(rows=None, error=None):
+        asked = []
+
+        def _read():
+            asked.append(1)
+            if error is not None:
+                raise error
+            return [dict(r) for r in rows]
+
+        _read.asked = asked
+        return _read
+
+    host4 = {"ip": "10.1.0.5", "hostname": "four", "ident_hex": "AABBCCDDEE01", "ident_type": 0, "subnet_id": 1}
+    host4b = {"ip": "10.2.0.5", "hostname": "four-b", "ident_hex": "AABBCCDDEE02", "ident_type": 0, "subnet_id": 2}
+    res6 = [
+        {
+            "addresses": ("2001:db8:1::10", "2001:DB8:1::11"),
+            "prefixes": ("2001:db8:ff00::/56",),
+            "hostname": "six",
+            "ident_hex": "AABBCCDDEE03",
+            "ident_type": 0,
+            "subnet_id": 10,
+        },
+        {
+            "addresses": ("2001:db8:2::10",),
+            "prefixes": (),
+            "hostname": "six-b",
+            "ident_hex": "00030001AABBCCDDEE04",
+            "ident_type": 1,
+            "subnet_id": 11,
+        },
+        {
+            "addresses": ("2001:db8:3::10",),
+            "prefixes": (),
+            "hostname": "six-loose",
+            "ident_hex": "",
+            "ident_type": 1,
+            "subnet_id": 12,
+        },
+        {
+            "addresses": ("fe80::10", "2001:db8:1::12%eth0"),
+            "prefixes": (),
+            "hostname": "six-bad",
+            "ident_hex": "",
+            "ident_type": 1,
+            "subnet_id": 10,
+        },
+        {
+            "addresses": ("2001:db8:1::13",),
+            "prefixes": (),
+            "hostname": "six-global",
+            "ident_hex": "",
+            "ident_type": 1,
+            "subnet_id": None,
+        },
+        {
+            "addresses": (),
+            "prefixes": ("2001:db8:ff01::/56",),
+            "hostname": "prefix-only",
+            "ident_hex": "",
+            "ident_type": 1,
+            "subnet_id": 10,
+        },
+        {
+            "addresses": ("2001:db8:77::10",),
+            "prefixes": (),
+            "hostname": "six-unknown",
+            "ident_hex": "",
+            "ident_type": 1,
+            "subnet_id": 77,
+        },
+    ]
+    state = {"v6_on": False}
+    r4 = reads([host4, host4b])
+    r6 = reads(res6)
+    v._reservations4, v._reservations6 = r4, r6
+    v._ipv6_on = lambda: state["v6_on"]
+    v._subnet6_map = lambda: SUBNETS6
+    v._get_db = lambda: FakeDB([[]])
+    v._can = lambda sid: sid == 1
+    got, unread = v._candidates()
+    check(
+        [c["label"] for c in got] == ["four"] and unread == [],
+        f"_candidates: with IPv6 off a scoped admin is offered the IPv4 reservations of the subnet, no sentence (got {got}, {unread})",
+    )
+    check(r6.asked == [], "_candidates: with IPv6 off no IPv6 reservation is asked for")
+    v._get_db = lambda: FakeDB([[{"ip": "10.1.0.9", "mac": "", "label": "ipam", "subnet_id": 1}]])
+    check(
+        [c["label"] for c in v._candidates()[0]] == ["four", "ipam"],
+        "_candidates: IPAM Lite's entries are still listed after Kea's",
+    )
+
+    state["v6_on"] = True
+    v._get_db = lambda: FakeDB([[]])
+    got, unread = v._candidates()
+    labels = [(c["label"], c["ip"], c["subnet_id"], c["mac"]) for c in got]
+    check(
+        labels
+        == [
+            ("four", "10.1.0.5", 1, "aa:bb:cc:dd:ee:01"),
+            ("six", "2001:db8:1::10", 1, "aa:bb:cc:dd:ee:03"),
+            ("six", "2001:db8:1::11", 1, "aa:bb:cc:dd:ee:03"),
+        ]
+        and unread == [],
+        f"_candidates: with IPv6 on a scoped admin is offered each IPv6 ADDRESS of a reservation in a subnet paired with theirs, under that IPv4 subnet, never a prefix, a link-local address or a zone (got {labels})",
+    )
+    v._can = lambda sid: True
+    got, unread = v._candidates()
+    labels = {c["label"]: c["subnet_id"] for c in got}
+    check(
+        labels
+        == {
+            "four": 1,
+            "four-b": 2,
+            "six": 1,
+            "six-b": 2,
+            "six-loose": None,
+            "six-global": None,
+            "six-unknown": None,
+        },
+        f"_candidates: an unrestricted admin is offered the reservations of every subnet, unpaired, global and unknown ones under no subnet (got {labels})",
+    )
+    check(
+        [c["mac"] for c in got if c["label"] == "six-b"] == [""],
+        "_candidates: a DUID is not a MAC",
+    )
+    v._can = lambda sid: sid == 1
+    check(
+        [c["label"] for c in v._candidates()[0] if c["ip"].count(":")] == ["six", "six"],
+        "_candidates: a scoped admin is never offered an unpaired, a global or an unknown subnet's reservation",
+    )
+
+    v._reservations4 = reads(error=StoreSaid("Kea (kea-1) did not answer when Jen asked it for its leases: timed out"))
+    v._reservations6 = reads(res6)
+    got, unread = v._candidates()
+    check(
+        [c["label"] for c in got] == ["six", "six"]
+        and len(unread) == 1
+        and unread[0].startswith("Kea (kea-1) did not answer when Jen asked it for its leases: timed out.")
+        and "leaves out Kea's reservations." in unread[0]
+        and unread[0].endswith("An address can still be typed."),
+        f"_candidates: Kea's reservations failing says so with the store's sentence and the IPv6 half is still listed (got {unread})",
+    )
+    v._reservations4 = reads([host4])
+    v._reservations6 = reads(error=StoreSaid("kea-dhcp6 (kea-1) did not answer."))
+    got, unread = v._candidates()
+    check(
+        [c["label"] for c in got] == ["four"]
+        and len(unread) == 1
+        and unread[0].startswith(
+            "kea-dhcp6 (kea-1) did not answer. The list below leaves out Kea's IPv6 reservations."
+        ),
+        f"_candidates: the IPv6 reservations failing says so, apart, and the IPv4 half is still listed (got {unread})",
+    )
+    v._reservations4 = reads(error=RuntimeError("Access denied for user 'jen'@'10.9.9.9' marker-bv12"))
+    v._reservations6 = reads(error=OSError("marker-bv12-six"))
+    got, unread = v._candidates()
+    check(
+        got == [] and len(unread) == 2 and not any("marker-bv12" in n or "Access denied" in n for n in unread),
+        f"_candidates: both failing gives two sentences and an error with none of its own never shows its text (got {unread})",
+    )
+    check(
+        all("details are in Jen's log" in n for n in unread)
+        and "Kea's reservations" in unread[0]
+        and "Kea's IPv6 reservations" in unread[1],
+        f"_candidates: the fixed sentences name what each leaves out (got {unread})",
+    )
+    v._reservations4 = reads(error=StoreSaid("IPv6 is off in Jen."))
+    state["v6_on"] = False
+    check(
+        v._candidates()[1][0].startswith("IPv6 is off in Jen. The list below"),
+        "_candidates: a sentence that already ends in a full stop gets no second one",
+    )
+    v._reservations4 = reads(error=StoreSaid(""))
+    check(
+        "details are in Jen's log" in v._candidates()[1][0],
+        "_candidates: an empty sentence is replaced by the fixed one",
+    )
+    v._reservations4 = reads([])
+    check(v._candidates() == ([], []), "_candidates: a store that answered with none says nothing")
+    v2 = load_plugin()
+    v6_api.ipv6_enabled = lambda: (_ for _ in ()).throw(RuntimeError("settings unreadable"))
+    check(v2._ipv6_on() is False, "_ipv6_on: a question that cannot be answered is 'off'")
+    v6_api.ipv6_enabled = lambda: True
+    check(v2._ipv6_on() is True, "_ipv6_on: asks Jen")
+    del v6_api.ipv6_enabled
+
+    # the page carries the sentences and the switch; a viewer's page asks for nothing
+    state["v6_on"] = True
+    v._reservations4 = reads(error=StoreSaid("Kea did not answer."))
+    v._reservations6 = reads(res6)
+    v._target_rows = list
+    v._subnet_map = lambda: SUBNETS4
+    v.render_template = lambda name, **kw: kw
+    sys.modules["flask_login"].current_user.role = "admin"
+    page_ctx = v.index()
+    check(
+        len(page_ctx["candidates_unread"]) == 1 and page_ctx["ipv6_on"] is True,
+        "index: an admin's page carries the sentences and says IPv6 is on",
+    )
+    asked_before = len(v._reservations4.asked)
+    sys.modules["flask_login"].current_user.role = "viewer"
+    page_ctx = v.index()
+    check(
+        page_ctx["candidates"] == []
+        and page_ctx["candidates_unread"] == []
+        and len(v._reservations4.asked) == asked_before,
+        "index: a viewer's page asks Kea for nothing and carries no sentence",
+    )
+    sys.modules["flask_login"].current_user.role = "admin"
+    state["v6_on"] = False
+    check(v.index()["ipv6_on"] is False, "index: with IPv6 off the page says so")
+
+    # BU19: a probe that broke inside Jen is not a host that did not answer
+    ping4 = {"ip": "10.1.0.5", "probe": "ping"}
+    ping6 = {"ip": "2001:db8:1::5", "probe": "ping"}
+    seen_commands = []
+
+    def _timeout(command, **k):
+        seen_commands.append(command)
+        raise _subprocess.TimeoutExpired(command, 3)
+
+    def _ns(run):
+        return types.SimpleNamespace(run=run, TimeoutExpired=_subprocess.TimeoutExpired)
+
+    v.subprocess = _ns(_timeout)
+    check(
+        v._probe_target(ping4) == (False, None, "no reply"),
+        f"_probe_target: a ping that did not come back in time is 'no reply' (got {v._probe_target(ping4)})",
+    )
+
+    def _broken(command, **k):
+        raise ValueError("secret detail marker-bu19")
+
+    v.subprocess = _ns(_broken)
+    got = v._probe_target(ping4)
+    check(
+        got[0] is None
+        and got[1] is None
+        and got[2].startswith(v.COULD_NOT_PROBE)
+        and "ValueError" in got[2]
+        and "marker-bu19" not in got[2],
+        f"_probe_target: any other exception of Jen's own in a ping is 'could not probe', its text is not on the row (got {got})",
+    )
+
+    def _ran(command, **k):
+        seen_commands.append(command)
+        return types.SimpleNamespace(returncode=0, stdout="64 bytes from x: time=0.5 ms", stderr="")
+
+    del seen_commands[:]
+    v.subprocess = _ns(_ran)
+    v._probe_target(ping4)
+    v._probe_target(ping6)
+    check(
+        seen_commands
+        == [["ping", "-c", "1", "-W", "1", "10.1.0.5"], ["ping", "-6", "-c", "1", "-W", "1", "2001:db8:1::5"]],
+        f"_probe_target: an IPv4 target is pinged as 1.2.0 did, an IPv6 target with -6 (got {seen_commands})",
+    )
+    v.subprocess = _ns(
+        lambda *a, **k: types.SimpleNamespace(returncode=2, stdout="", stderr="ping: connect: Network is unreachable\n")
+    )
+    check(
+        v._probe_target(ping6) == (None, None, "could not probe: ping: connect: Network is unreachable"),
+        "_probe_target: ping's own error (exit 2), for an IPv6 target too, is 'could not probe'",
+    )
+
+    import errno as _errno_v
+
+    def _connect_error(code):
+        def _c(*a, **k):
+            raise OSError(code, "an error")
+
+        return _c
+
+    def _connect_bug(*a, **k):
+        raise ValueError("secret detail marker-bu19")
+
+    tcp4 = {"ip": "10.1.0.5", "probe": "tcp:22,80"}
+    tcp6 = {"ip": "2001:db8:1::5", "probe": "tcp:22,80"}
+    v.socket = types.SimpleNamespace(create_connection=_connect_bug)
+    for target in (tcp4, tcp6):
+        got = v._probe_target(target)
+        check(
+            got[0] is None
+            and got[2].startswith(v.COULD_NOT_PROBE)
+            and "ValueError" in got[2]
+            and "marker-bu19" not in got[2],
+            f"_probe_target: a TCP probe that broke inside Jen is 'could not probe', and it stops at the first port ({target['ip']}: {got})",
+        )
+    tried = []
+
+    def _refuse_and_count(address, timeout=None):
+        tried.append(address)
+        raise ConnectionRefusedError(_errno_v.ECONNREFUSED, "Connection refused")
+
+    v.socket = types.SimpleNamespace(create_connection=_refuse_and_count)
+    got = v._probe_target(tcp6)
+    check(
+        got[0] is False and tried == [("2001:db8:1::5", 22), ("2001:db8:1::5", 80)] and "Connection refused" in got[2],
+        f"_probe_target: an IPv6 target is connected to by its address, every port in turn, and a refusal is a down host (got {got}, {tried})",
+    )
+    for code in (_errno_v.ENETUNREACH, _errno_v.EAFNOSUPPORT, _errno_v.EADDRNOTAVAIL):
+        v.socket = types.SimpleNamespace(create_connection=_connect_error(code))
+        check(
+            v._probe_target(tcp6)[0] is None,
+            f"_probe_target: an IPv6 target on a host with no IPv6 (errno {code}) is 'could not probe'",
+        )
+    v.socket = types.SimpleNamespace(create_connection=_connect_error(_errno_v.ENETUNREACH))
+    check(
+        v._probe_target(tcp4)[0] is False,
+        "_probe_target: the same error for an IPv4 target is a down host, as it was in 1.2.0",
+    )
+    v.socket = types.SimpleNamespace(create_connection=_connect_error(_errno_v.EHOSTUNREACH))
+    check(
+        v._probe_target(tcp6)[0] is False,
+        "_probe_target: no route to an IPv6 host (a router said so) is a down host",
+    )
+    check(
+        v._probe_target({"ip": "10.1.0.5", "probe": "garbage"})[0] is None
+        and v._probe_target({"ip": "10.1.0.5", "probe": "garbage"})[2]
+        == v.COULD_NOT_PROBE + ": invalid probe configuration",
+        "_probe_target: a stored probe that cannot be read is 'could not probe', not a down host",
+    )
+
+    # the same through a tick: such a probe moves no state and sends no alert
+    for broken in ("timeout-is-a-failure", "bug"):
+        store6 = _Store(
+            [
+                {
+                    "id": 1,
+                    "ip": "2001:db8:1::5",
+                    "probe": "ping",
+                    "interval_min": 5,
+                    "fails_to_down": 1,
+                    "label": "",
+                    "subnet_id": 1,
+                    "mac": "",
+                    "enabled": 1,
+                }
+            ]
+        )
+        store6.state[1] = {"state": "up", "consecutive_fails": 0, "last_error": ""}
+        sent6 = []
+        t = load_plugin()
+        t._get_db = lambda store6=store6: store6
+        t._alert_transition = lambda target, new, sent6=sent6: sent6.append(new)
+        t.subprocess = _ns(_timeout if broken.startswith("timeout") else _broken)
+        t._tick()
+        if broken.startswith("timeout"):
+            check(
+                store6.state[1]["state"] == "down" and sent6 == ["down"],
+                f"_tick: an IPv6 target whose ping times out is a failed check (got {store6.state[1]}, {sent6})",
+            )
+        else:
+            check(
+                store6.checks == []
+                and store6.state[1]["state"] == "up"
+                and sent6 == []
+                and store6.state[1]["last_error"].startswith(t.COULD_NOT_PROBE),
+                f"_tick: an IPv6 target whose probe broke inside Jen stores no check, moves no state and sends no alert (got {store6.state[1]}, {sent6})",
+            )
+
+    # the routes
+    def route_world(can, key=None):
+        w6 = load_plugin()
+        sys.modules["flask"].g = types.SimpleNamespace(api_key=key)
+        flashed6 = []
+        w6.flash = lambda msg, cat="message": flashed6.append(msg)
+        w6.redirect = lambda where: "redirect"
+        w6.url_for = lambda *a, **k: "/"
+        w6.jsonify = lambda payload: payload
+        w6._subnet_map = lambda: SUBNETS4
+        w6._subnet6_map = lambda: SUBNETS6
+        w6._can = can
+        w6._ipv6_on = lambda: (_ for _ in ()).throw(AssertionError("a typed address needs no switch"))
+        return w6, flashed6
+
+    form = lambda **kw: types.SimpleNamespace(form=kw, args=kw)  # noqa: E731
+    for label, can, typed, stored_ip, stored_subnet in (
+        ("a scoped admin, an address in a subnet paired with theirs", only_one, "2001:DB8:1:0::5", "2001:db8:1::5", 1),
+        ("an unrestricted admin, an address in an unpaired subnet", everything, "2001:db8:3::5", "2001:db8:3::5", None),
+        ("an unrestricted admin, an address in no subnet", everything, "fd00::5", "fd00::5", None),
+        (
+            "an unrestricted admin, an address in a subnet paired with B",
+            everything,
+            "2001:db8:2::5",
+            "2001:db8:2::5",
+            2,
+        ),
+    ):
+        w6, flashed6 = route_world(can)
+        fdb = FakeDB()
+        w6._get_db = lambda fdb=fdb: fdb
+        w6.request = form(ip=typed, label="six", probe="ping")
+        w6.add_target()
+        inserts = [s for s in fdb.statements if s[0] == "INSERT"]
+        check(
+            len(inserts) == 1 and inserts[0][2][0] == stored_ip and inserts[0][2][2] == stored_subnet,
+            f"add_target: {label}: stored compressed and lower case, under the IPv4 subnet of the pair ({stored_ip}, {stored_subnet}; got {inserts})",
+        )
+        check(
+            fdb.statements[0][2] == (stored_ip,),
+            "add_target: the duplicate check is made on the address as it is stored",
+        )
+    for label, can, typed in (
+        ("a scoped admin, an address in a subnet paired with B", only_one, "2001:db8:2::5"),
+        ("a scoped admin, an address in an unpaired subnet", only_one, "2001:db8:3::5"),
+        ("a scoped admin, an address in no subnet", only_one, "fd00::5"),
+    ):
+        w6, flashed6 = route_world(can)
+        fdb = FakeDB()
+        w6._get_db = lambda fdb=fdb: fdb
+        w6.request = form(ip=typed, label="six", probe="ping")
+        w6.add_target()
+        check(
+            fdb.statements == [] and flashed6 == [w6.ADDRESS_REFUSAL],
+            f"add_target: {label} is refused with the one sentence and nothing is written (got {flashed6})",
+        )
+    for typed, sentence in (
+        ("fe80::1%eth0", v.ZONE_REFUSAL),
+        ("fe80::1", v.LINK_LOCAL_REFUSAL),
+        ("::ffff:10.1.0.5", v.MAPPED_REFUSAL.format(v4="10.1.0.5")),
+        ("not an address", v.INVALID_ADDRESS),
+    ):
+        w6, flashed6 = route_world(everything)
+        fdb = FakeDB()
+        w6._get_db = lambda fdb=fdb: fdb
+        w6.request = form(ip=typed, label="six", probe="ping")
+        w6.add_target()
+        check(
+            fdb.statements == [] and flashed6 == [sentence],
+            f"add_target: {typed!r} is refused and the page says why (got {flashed6})",
+        )
+    w6, flashed6 = route_world(everything)
+    fdb = FakeDB([{"id": 3}])
+    w6._get_db = lambda fdb=fdb: fdb
+    w6.request = form(ip="2001:0DB8:1::0005", label="", probe="ping")
+    w6.add_target()
+    check(
+        fdb.kinds() == ["SELECT"] and "already being watched" in flashed6[-1] and "2001:db8:1::5" in flashed6[-1],
+        f"add_target: a second spelling of an address that is watched is not a second target (got {flashed6})",
+    )
+    w6, flashed6 = route_world(only_one)
+    fdb = FakeDB()
+    w6._get_db = lambda fdb=fdb: fdb
+    w6.request = types.SimpleNamespace(args={"ip": "2001:db8:1::9", "mac": "", "hostname": "h", "subnet_id": "2"})
+    w6.watch_from_row()
+    inserts = [s for s in fdb.statements if s[0] == "INSERT"]
+    check(
+        len(inserts) == 1 and inserts[0][2][0] == "2001:db8:1::9" and inserts[0][2][2] == 1,
+        f"watch_from_row: an IPv6 address is stored under the subnet of its pair, not the one the URL claimed (got {inserts})",
+    )
+    w6, flashed6 = route_world(only_one)
+    fdb = FakeDB()
+    w6._get_db = lambda fdb=fdb: fdb
+    w6.request = types.SimpleNamespace(args={"ip": "fe80::1%eth0", "mac": "", "hostname": "h"})
+    w6.watch_from_row()
+    check(fdb.statements == [] and flashed6 == [w6.ZONE_REFUSAL], "watch_from_row: a zone index is refused")
+
+    for ip, ok in (("2001:db8:1::7", True), ("2001:db8:2::7", False), ("2001:db8:3::7", False), ("fd00::7", False)):
+        w6, flashed6 = route_world(only_one, {"name": "k", "subnet_ids": [1]})
+        fdb = FakeDB()
+        w6._get_db = lambda fdb=fdb: fdb
+        sys.modules["flask"].request = types.SimpleNamespace(
+            get_json=lambda silent=True, ip=ip: {"ip": ip, "label": "x"}
+        )
+        result = w6._api_add_target()
+        if ok:
+            check(
+                isinstance(result, dict)
+                and result.get("ok") is True
+                and result["ip"] == ip
+                and any(s[0] == "INSERT" and s[2][2] == 1 for s in fdb.statements),
+                f"api add: a key scoped to subnet 1 can add {ip}, in the subnet paired with it (got {result})",
+            )
+        else:
+            check(
+                result[1] == 403 and fdb.statements == [],
+                f"api add: a key scoped to subnet 1 cannot add {ip} (got {result})",
+            )
+    for ip, answer in (("fe80::1", v.LINK_LOCAL_REFUSAL), ("fe80::1%eth0", v.ZONE_REFUSAL), ("nope", "invalid ip")):
+        w6, flashed6 = route_world(everything, {"name": "k", "subnet_ids": None})
+        sys.modules["flask"].request = types.SimpleNamespace(get_json=lambda silent=True, ip=ip: {"ip": ip})
+        got = w6._api_add_target()
+        check(got == ({"error": answer}, 400), f"api add: {ip!r} is a 400 that says why (got {got})")
+    w6, flashed6 = route_world(everything, {"name": "k", "subnet_ids": None})
+    fdb = FakeDB()
+    w6._get_db = lambda fdb=fdb: fdb
+    sys.modules["flask"].request = types.SimpleNamespace(
+        get_json=lambda silent=True: {"ip": "2001:db8:3::7", "label": "x"}
+    )
+    got = w6._api_add_target()
+    check(
+        got.get("ok") is True and any(s[0] == "INSERT" and s[2][2] is None for s in fdb.statements),
+        "api add: an unrestricted key can add an IPv6 address in an unpaired subnet, under no subnet",
+    )
+
+    # the Investigation page finds a target by the IPv6 addresses of the client too
+    subject = types.SimpleNamespace(
+        ip="2001:DB8:1::5",
+        leases4=[{"ip": "10.1.0.5"}],
+        reservations=[],
+        leases6=[{"address": "2001:db8:1::6"}, {"address": "fe80::1"}, {"address": "2001:db8:1::5"}],
+        reservations6=[{"addresses": ("2001:db8:1::7",)}, "junk", {"addresses": None}],
+    )
+    check(
+        v.subject_addresses(subject) == ["2001:db8:1::5", "10.1.0.5", "2001:db8:1::6", "2001:db8:1::7"],
+        f"subject_addresses: the client's IPv6 addresses are found in the form a target is stored in, link-local ones not (got {v.subject_addresses(subject)})",
+    )
+    check(
+        v.subject_addresses(
+            types.SimpleNamespace(
+                ip="10.1.0.5",
+                leases4=[{"ip": "10.1.0.5"}, {"ip": "x"}, {"ip": None}],
+                reservations=[{"ip": "10.1.0.6"}],
+            )
+        )
+        == ["10.1.0.5", "10.1.0.6"],
+        "subject_addresses: a client with IPv4 addresses only gets what 1.2.0 gave",
+    )
+
+    # the page (rendered with jinja2, the engine Jen's pages use): the notes, the switch, and the page as it was with IPv6 off
+    from jinja2 import DictLoader, Environment
+
+    _tpl = pathlib.Path(ROOT, "templates", "watchdog", "index.html").read_text(encoding="utf-8")
+
+    def _render(source, **ctx):
+        env = Environment(
+            loader=DictLoader(
+                {
+                    "base.html": "{% block content %}{% endblock %}",
+                    "_investigate.html": "{% macro investigate_link(a, b) %}{% endmacro %}",
+                    "wd.html": source,
+                }
+            ),
+            autoescape=True,
+        )
+        env.globals.update(
+            icon=lambda *a, **k: "", csrf_token=lambda: "t", csp_nonce="n", url_for=lambda e, **k: "/x/" + e
+        )
+        env.filters["utcfmt"] = str
+        base = {"rows": [], "candidates": [], "is_admin": True, "interval_choices": (5,), "fails_choices": (3,)}
+        base.update(ctx)
+        return env.get_template("wd.html").render(**base)
+
+    a_row = {
+        "id": 1,
+        "ip": "2001:db8:1::5",
+        "label": "six",
+        "state": "up",
+        "enabled": 1,
+        "subnet_name": "A",
+        "last_ok_at": None,
+        "uptime_pct": 100,
+        "probe": "ping",
+        "last_error": "",
+        "mac": "",
+    }
+    said = ["Kea did not <b>answer</b>. The list below leaves out Kea's reservations.", "Second."]
+    with_notes = _render(_tpl, candidates_unread=said, ipv6_on=True)
+    check(
+        with_notes.count('data-wd-note="candidates-unread"') == 2
+        and "&lt;b&gt;answer&lt;/b&gt;" in with_notes
+        and "<b>answer</b>" not in with_notes,
+        "index.html: each sentence is printed once, escaped, under the address field",
+    )
+    check(
+        "probes IPv4 and IPv6 addresses" in with_notes
+        and 'placeholder="10.0.0.5 or 2001:db8::5"' in with_notes
+        and "IPv4 addresses only" not in with_notes,
+        "index.html: with IPv6 on the page says it probes both, and the field shows an IPv6 example",
+    )
+    off = _render(_tpl, ipv6_on=False, candidates_unread=[])
+    check(
+        'placeholder="10.0.0.5"' in off
+        and "IPv6" not in off
+        and "2001:db8" not in off
+        and "candidates-unread" not in off,
+        "index.html: with IPv6 off nothing of IPv6 is on the page",
+    )
+    note_span = _re.search(r"\{% for note in candidates_unread %\}.*?\{% endfor %\}", _tpl, _re.S)
+    banner_span = _re.search(r"\{% if ipv6_on %\}.*?\{% endif %\}", _tpl, _re.S)
+    placeholder = "{{ '10.0.0.5 or 2001:db8::5' if ipv6_on else '10.0.0.5' }}"
+    check(
+        note_span is not None and banner_span is not None and placeholder in _tpl,
+        "index.html: the three IPv6 pieces are the ones the check below takes away",
+    )
+    plain = _tpl.replace(note_span.group(0), "").replace(banner_span.group(0), "").replace(placeholder, "10.0.0.5")
+    for rows in ([], [a_row]):
+        for admin in (True, False):
+            check(
+                _render(_tpl, rows=rows, is_admin=admin, ipv6_on=False, candidates_unread=[])
+                == _render(plain, rows=rows, is_admin=admin),
+                f"index.html: with IPv6 off the page is byte for byte the page without the new pieces ({len(rows)} rows, admin {admin})",
+            )
+
+    import json as _json
+
+    manifest = _json.loads(pathlib.Path(ROOT, "manifest.json").read_text(encoding="utf-8"))
+    check(
+        manifest["requires_jen"] == "7.4.0"
+        and [m["version"] for m in manifest["db_migrations"]] == [1, 2, 3, 4, 5]
+        and manifest["db_migrations"][-1]["sql"] == "ALTER TABLE wd_targets MODIFY COLUMN ip VARCHAR(45) NOT NULL",
+        "manifest: 1.3.0 needs Jen 7.4.0 (it imports the IPv6 names) and adds one plain ALTER as migration 5",
+    )
+
     if failures:
         print(f"\n{len(failures)} check(s) failed")
         return 1
