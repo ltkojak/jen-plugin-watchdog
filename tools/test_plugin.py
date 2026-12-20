@@ -1873,17 +1873,60 @@ def main():
         got[0] is False and tried == [("2001:db8:1::5", 22), ("2001:db8:1::5", 80)] and "Connection refused" in got[2],
         f"_probe_target: an IPv6 target is connected to by its address, every port in turn, and a refusal is a down host (got {got}, {tried})",
     )
-    for code in (_errno_v.ENETUNREACH, _errno_v.EAFNOSUPPORT, _errno_v.EADDRNOTAVAIL):
+    for code in (_errno_v.EAFNOSUPPORT, _errno_v.EADDRNOTAVAIL):
         v.socket = types.SimpleNamespace(create_connection=_connect_error(code))
         check(
             v._probe_target(tcp6)[0] is None,
             f"_probe_target: an IPv6 target on a host with no IPv6 (errno {code}) is 'could not probe'",
         )
+    # v1.3.1 - ENETUNREACH is this host's own answer only when this host has no route to the address
     v.socket = types.SimpleNamespace(create_connection=_connect_error(_errno_v.ENETUNREACH))
+    _real_route6 = v._this_host_has_a_route6
+    asked = []
+
+    def _no_route(address):
+        asked.append(address)
+        return False
+
+    v._this_host_has_a_route6 = _no_route
+    got = v._probe_target(tcp6)
     check(
-        v._probe_target(tcp4)[0] is False,
-        "_probe_target: the same error for an IPv4 target is a down host, as it was in 1.2.0",
+        got[0] is None and got[2].startswith(v.COULD_NOT_PROBE) and asked == [tcp6["ip"]],
+        f"_probe_target: ENETUNREACH on an IPv6 target this host has no route to is 'could not probe' ({got}, {asked})",
     )
+    v._this_host_has_a_route6 = lambda address: True
+    got = v._probe_target(tcp6)
+    check(
+        got[0] is False and got[2].startswith("no response on port(s)"),
+        f"_probe_target: ENETUNREACH on an IPv6 target this host has a route to is the network's answer, a down host ({got})",
+    )
+    asked.clear()
+    v._this_host_has_a_route6 = _no_route
+    check(
+        v._probe_target(tcp4)[0] is False and asked == [],
+        "_probe_target: the same error for an IPv4 target is a down host, as it was in 1.2.0, and no route is looked up",
+    )
+    v._this_host_has_a_route6 = _real_route6
+    import socket as _socket_real
+
+    _kept_socket = v.socket
+    v.socket = _socket_real
+    check(
+        v._this_host_has_a_route6("::1") is True,
+        "_this_host_has_a_route6: the loopback address has a route",
+    )
+
+    def _no_ipv6_socket(*args, **kwargs):
+        raise OSError(_errno_v.EAFNOSUPPORT, "Address family not supported by protocol")
+
+    v.socket = types.SimpleNamespace(
+        socket=_no_ipv6_socket, AF_INET6=_socket_real.AF_INET6, SOCK_DGRAM=_socket_real.SOCK_DGRAM
+    )
+    check(
+        v._this_host_has_a_route6("2001:db8::5") is False,
+        "_this_host_has_a_route6: a host whose kernel has no IPv6 has no route",
+    )
+    v.socket = _kept_socket
     v.socket = types.SimpleNamespace(create_connection=_connect_error(_errno_v.EHOSTUNREACH))
     check(
         v._probe_target(tcp6)[0] is False,
