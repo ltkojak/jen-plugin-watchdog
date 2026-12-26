@@ -1664,6 +1664,63 @@ def main():
         "_candidates: IPAM Lite's entries are still listed after Kea's",
     )
 
+    # 1.3.2 - the picker's read of IPAM Lite's entries names its family; an IPAM Lite before 1.10.0 (error 1054) is read as it always was
+    class OldIpamDB(FakeDB):
+        """A statement that names `family` is refused with `exc`; every other one answers."""
+
+        def __init__(self, exc, selects=None):
+            super().__init__(selects)
+            self.exc = exc
+
+        def execute(self, sql, params=()):
+            super().execute(sql, params)
+            if "family" in sql:
+                raise self.exc
+
+    class _DbError(Exception):
+        pass
+
+    ipam_rows = [
+        {"ip": "10.1.0.9", "mac": "", "label": "ipam", "subnet_id": 1},
+        {"ip": "10.2.0.9", "mac": "", "label": "ipam-two", "subnet_id": 2},
+    ]
+    new_db = FakeDB([list(ipam_rows)])
+    v._get_db = lambda: new_db
+    got, unread = v._candidates()
+    asked = [s[1] for s in new_db.statements]
+    check(
+        [c["label"] for c in got] == ["four", "ipam"]
+        and unread == []
+        and len(asked) == 1
+        and "WHERE subnet_kind='kea' AND family=4 AND entry_status IN ('static','planned')" in asked[0],
+        f"_candidates (1.3.2): with IPAM Lite 1.10.0 the one read asks for family=4, and a row is still judged by its subnet (got {got}, {asked})",
+    )
+    old_db = OldIpamDB(_DbError(1054, "Unknown column 'family' in 'where clause'"), [list(ipam_rows)])
+    v._get_db = lambda: old_db
+    got, unread = v._candidates()
+    asked = [s[1] for s in old_db.statements]
+    check(
+        [c["label"] for c in got] == ["four", "ipam"]
+        and unread == []
+        and len(asked) == 2
+        and "family=4" in asked[0]
+        and "family" not in asked[1]
+        and asked[1] == asked[0].replace("AND family=4 ", ""),
+        f"_candidates (1.3.2): error 1054 is an IPAM Lite before 1.10.0: the read it always was, once, and its entries are listed (got {got}, {asked})",
+    )
+    for label, exc in (
+        ("1146, IPAM Lite not installed", _DbError(1146, "no such table")),
+        ("2006", _DbError(2006, "gone away")),
+        ("no code", _DbError()),
+    ):
+        other_db = OldIpamDB(exc, [list(ipam_rows)])
+        v._get_db = lambda other_db=other_db: other_db
+        got, unread = v._candidates()
+        check(
+            [c["label"] for c in got] == ["four"] and len(other_db.statements) == 1,
+            f"_candidates (1.3.2): an error that is not 1054 ({label}) is not retried without family, and Kea's hosts are still listed (got {got})",
+        )
+
     state["v6_on"] = True
     v._get_db = lambda: FakeDB([[]])
     got, unread = v._candidates()
@@ -2220,6 +2277,7 @@ def main():
         and manifest["db_migrations"][-1]["sql"] == "ALTER TABLE wd_targets MODIFY COLUMN ip VARCHAR(45) NOT NULL",
         "manifest: 1.3.0 needs Jen 7.4.0 (it imports the IPv6 names) and adds one plain ALTER as migration 5",
     )
+    check(manifest["version"] == "1.3.2", "manifest: 1.3.2, and no migration after 5")
 
     if failures:
         print(f"\n{len(failures)} check(s) failed")
